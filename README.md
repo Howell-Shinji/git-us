@@ -36,7 +36,7 @@ The sidebar has three collapsible sections: **Repositories** shows the selected 
 - **Accept Incoming** — keep theirs, discard ours
 - **Accept Both** — concatenate both sides
 
-The file is written back and staged automatically.
+GitUS checks the file against the preview before applying your choice. If an editor has saved newer content, the dialog reloads it for review. Confirming the current preview writes the resolution and stages the file.
 
 ### Branch & Stash
 
@@ -129,6 +129,7 @@ npm ci
 npm run dev   # watch mode
 npm run build # production bundle
 npm run check # TypeScript validation
+npm test      # build and run Git regression tests in temporary repositories
 ```
 
 Requires Node ≥ 18 and a local Git installation.
@@ -150,10 +151,10 @@ Review changes before destructive actions and keep an external backup of importa
 ## Releasing
 
 1. Ensure `minAppVersion` in `manifest.json` is correct.
-2. Run `npm version patch`, `npm version minor`, or `npm version major`.
-3. Push the commit and the generated numeric tag, for example `1.0.5`.
-4. GitHub Actions builds and validates the plugin, then creates a draft release containing `main.js`, `manifest.json`, and `styles.css`.
-5. Review the generated draft release notes and publish the release.
+2. Run `npm run release:check` and commit the changes.
+3. Run `npm --tag-version-prefix='' version patch` (or `minor` or `major`) to create the version commit and a numeric tag matching `manifest.json`.
+4. Push the commit and tag together, for example `git push --atomic origin main 1.0.9` for version 1.0.9.
+5. The release workflow checks the tag, builds the plugin, runs the regression tests, and publishes a GitHub Release with `main.js`, `manifest.json`, and `styles.css`.
 
 ---
 

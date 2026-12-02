@@ -118,21 +118,6 @@ interface SourceControlState {
   error: string | null;
 }
 
-function updateCommitButtonState(
-  button: HTMLButtonElement | null,
-  input: HTMLTextAreaElement | null,
-  state: SourceControlState
-): void {
-  if (!button) return;
-  const status = state.snapshot?.status;
-  button.setText(status?.staged ? `Commit (${status.staged})` : "Commit");
-  button.disabled =
-    (input?.value.trim().length ?? 0) === 0 ||
-    !status?.staged ||
-    status.conflicts > 0 ||
-    Boolean(state.operation);
-}
-
 interface ConflictBlock {
   ours: string;
   base: string;
@@ -569,8 +554,7 @@ class ConflictResolverModal extends Modal {
       contentEl.createEl("p", { text: "No conflict markers found. File may already be resolved." });
       const markBtn = contentEl.createEl("button", { text: "Mark as Resolved" });
       markBtn.onclick = async () => {
-        await this.plugin.stageRepoFile(this.repoRoot, this.filePath);
-        this.close();
+        await this.applyResolution(content);
       };
       return;
     }
@@ -624,18 +608,34 @@ class ConflictResolverModal extends Modal {
     actions.createEl("button", { text: "Cancel" }).onclick = () => this.close();
   }
 
-  private async applyResolution(content: string, choice: "ours" | "theirs" | "both"): Promise<void> {
-    try {
-      const resolved = resolveConflictMarkers(content, choice);
+  private async applyResolution(content: string, choice?: "ours" | "theirs" | "both"): Promise<void> {
+    const staged = await this.plugin.runSourceControlAction("Resolving conflict…", async () => {
       const absPath = resolveInsideRoot(this.repoRoot, this.filePath);
-      await fs.writeFile(absPath, resolved, "utf8");
-      const staged = await this.plugin.stageRepoFile(this.repoRoot, this.filePath);
-      if (staged) {
-        new Notice(`Resolved with ${choice} and staged`);
-        this.close();
+      const vault = this.app.vault;
+      const vaultRoot = vault.adapter instanceof FileSystemAdapter ? vault.adapter.getBasePath() : null;
+      const file = vaultRoot && isWithinRoot(vaultRoot, absPath)
+        ? vault.getFileByPath(normalizeToPosix(path.relative(vaultRoot, absPath))) : null;
+      const stale = new Error("File changed on disk. Review the updated file and confirm again.");
+      const resolvePreview = (current: string): string => {
+        if (current !== content) throw stale;
+        return choice ? resolveConflictMarkers(current, choice) : current;
+      };
+      try {
+        if (choice && file) {
+          await vault.process(file, resolvePreview);
+        } else {
+          const resolved = resolvePreview(await fs.readFile(absPath, "utf8"));
+          if (choice) await fs.writeFile(absPath, resolved, "utf8");
+        }
+      } catch (error) {
+        if (error === stale) await this.onOpen();
+        throw error;
       }
-    } catch (error) {
-      this.plugin.reportSourceControlError("Resolve conflict", error);
+      await this.plugin.runGitPublic(["add", "-A", "--", toLiteralPathspec(this.filePath)], this.repoRoot);
+    });
+    if (staged) {
+      new Notice("Conflict resolution staged");
+      this.close();
     }
   }
 }
@@ -1052,9 +1052,7 @@ class SourceControlView extends ItemView {
 
       ta.addEventListener("input", () => {
         this.commitDrafts.set(snapshot.repoRoot, ta.value);
-        updateCommitButtonState(this.commitBtnEl, ta, this.plugin.getSourceControlState());
-        commitAction.disabled = commitBtn.disabled;
-        commitMore.disabled = commitBtn.disabled;
+        this.updateCommitControls();
       });
 
       ta.addEventListener("keydown", (e: KeyboardEvent) => {
@@ -1064,21 +1062,7 @@ class SourceControlView extends ItemView {
         }
       });
 
-      const commitDraft = async (pushAfter: boolean): Promise<void> => {
-        const msg = ta.value.trim();
-        if (!msg) { new Notice("Enter a commit message"); return; }
-        const snap = await this.plugin.getActiveRepoSnapshot();
-        if (!snap) return;
-        const committed = await this.plugin.commitWithMessage(snap.repoRoot, msg);
-        if (committed) {
-          ta.value = "";
-          this.commitDrafts.delete(snap.repoRoot);
-          commitBtn.disabled = true;
-          commitAction.disabled = true;
-          commitMore.disabled = true;
-          if (pushAfter) await this.plugin.pushCurrentRepo();
-        }
-      };
+      const commitDraft = (pushAfter: boolean) => this.commitDraft(snapshot.repoRoot, pushAfter);
       commitBtn.onclick = async () => { await guard("Commit", () => commitDraft(false)); };
       commitMore.onclick = (event) => {
         const menu = new Menu();
@@ -1116,8 +1100,8 @@ class SourceControlView extends ItemView {
           }));
         menu.showAtMouseEvent(event);
       };
-      makeAction(graph.actions, "arrow-down-to-line", "Pull", () => this.plugin.pullCurrentRepo());
-      makeAction(graph.actions, "arrow-up-from-line", "Push", () => this.plugin.pushCurrentRepo());
+      makeAction(graph.actions, "arrow-down-to-line", "Pull", () => this.plugin.pullCurrentRepo(snapshot.repoRoot));
+      makeAction(graph.actions, "arrow-up-from-line", "Push", () => this.plugin.pushCurrentRepo(snapshot.repoRoot));
       makeAction(graph.actions, "refresh-cw", "Refresh graph", () => this.loadGraph(snapshot.repoRoot, true));
       const graphMore = graph.actions.createEl("button", { cls: "vlg-workbench-icon" });
       graphMore.setAttr("aria-label", "Graph actions");
@@ -1151,9 +1135,7 @@ class SourceControlView extends ItemView {
     if (this.headlineEl) {
       this.headlineEl.setText(snapshot.status.branch);
     }
-    updateCommitButtonState(this.commitBtnEl, this.commitInputEl, state);
-    if (this.commitActionEl && this.commitBtnEl) this.commitActionEl.disabled = this.commitBtnEl.disabled;
-    if (this.commitMoreEl && this.commitBtnEl) this.commitMoreEl.disabled = this.commitBtnEl.disabled;
+    this.updateCommitControls();
     if (this.changesCountEl) this.changesCountEl.setText(String(snapshot.changes.length));
     if (this.commitHintEl) {
       this.commitHintEl.setText(
@@ -1192,6 +1174,32 @@ class SourceControlView extends ItemView {
     if (conflictChanges.length > 0) this.renderChangeSection(body, snapshot.repoRoot, "Merge Changes", conflictChanges);
     if (stagedChanges.length > 0) this.renderChangeSection(body, snapshot.repoRoot, "Staged Changes", stagedChanges);
     if (workingChanges.length > 0) this.renderChangeSection(body, snapshot.repoRoot, "Changes", workingChanges);
+  }
+
+  private updateCommitControls(): void {
+    const button = this.commitBtnEl;
+    if (!button) return;
+    const { snapshot, operation } = this.plugin.getSourceControlState();
+    const status = snapshot?.status;
+    button.setText(status?.staged ? `Commit (${status.staged})` : "Commit");
+    button.disabled = !this.commitInputEl?.value.trim() || !status?.staged || status.conflicts > 0 || Boolean(operation);
+    if (this.commitActionEl) this.commitActionEl.disabled = button.disabled;
+    if (this.commitMoreEl) this.commitMoreEl.disabled = button.disabled;
+  }
+
+  private async commitDraft(repoRoot: string, pushAfter: boolean): Promise<void> {
+    const draft = this.commitDrafts.get(repoRoot);
+    if (!draft?.trim()) { new Notice("Enter a commit message"); return; }
+    if (!await this.plugin.commitWithMessage(repoRoot, draft.trim())) return;
+
+    if (this.commitDrafts.get(repoRoot) === draft) {
+      this.commitDrafts.delete(repoRoot);
+      if (this.commitInputEl && this.plugin.getSourceControlState().snapshot?.repoRoot === repoRoot) {
+        this.commitInputEl.value = "";
+        this.updateCommitControls();
+      }
+    }
+    if (pushAfter) await this.plugin.pushCurrentRepo(repoRoot);
   }
 
   private createWorkbenchSection(
@@ -1327,8 +1335,8 @@ class SourceControlView extends ItemView {
       .map(([k, v]) => `${k}:${v}`)
       .join(",");
     const changes = snapshot.changes
-      .map((c) => `${c.x}${c.y}${c.path}${c.staged}${c.unstaged}${c.untracked}${c.conflicted}`)
-      .join("|");
+      .map((c) => `${c.x}${c.y}${c.path}\0${c.originalPath ?? ""}`)
+      .join("\0");
     const limits = [...this.sectionRenderLimits.entries()].map(([k, v]) => `${k}:${v}`).join(",");
     return `${snapshot.repoRoot}||${snapshot.status.branch}||${snapshot.status.ahead}:${snapshot.status.behind}||${changes}||${collapsed}||${limits}||${this.plugin.getKnownRepos().join("|")}||${state.loading}:${state.operation ?? ""}:${state.error ?? ""}`;
   }
@@ -1585,11 +1593,13 @@ class SourceControlView extends ItemView {
       }
 
       if (change.staged) {
-        result.push({ path: change.path, originalPath: change.originalPath, mode: "staged", statusCode: change.x });
+        const originalPath = change.x === "R" || change.x === "C" ? change.originalPath : undefined;
+        result.push({ path: change.path, originalPath, mode: "staged", statusCode: change.x });
       }
 
       if (change.unstaged) {
-        result.push({ path: change.path, originalPath: change.originalPath, mode: "unstaged", statusCode: change.y });
+        const originalPath = change.y === "R" || change.y === "C" ? change.originalPath : undefined;
+        result.push({ path: change.path, originalPath, mode: "unstaged", statusCode: change.y });
       }
     }
 
@@ -1600,7 +1610,6 @@ class SourceControlView extends ItemView {
 class VsCodeLikeGitPlugin extends Plugin {
   settings!: GitPluginSettings;
   private statusBarEl: HTMLElement | null = null;
-  private currentRepoRoot: string | null = null;
   private currentFile: TFile | null = null;
   private refreshTimerId: number | null = null;
   private refreshDebounceId: number | null = null;
@@ -1613,9 +1622,8 @@ class VsCodeLikeGitPlugin extends Plugin {
     operation: null,
     error: null
   };
-  private refreshRequestId = 0;
-  private refreshCompletedId = 0;
-  private refreshPromise: Promise<void> | null = null;
+  private refreshTail: Promise<void> = Promise.resolve();
+  private refreshQueued = false;
   private refreshManualRequested = false;
   private activeOperation: string | null = null;
 
@@ -1675,102 +1683,26 @@ class VsCodeLikeGitPlugin extends Plugin {
   }
 
   private registerCommands(): void {
-    this.addCommand({
-      id: "refresh-context",
-      name: "Refresh context",
-      callback: async () => {
-        await this.refreshContext(true);
-      }
-    });
+    const add = (id: string, name: string, callback: () => Promise<void>) =>
+      this.addCommand({ id, name, callback });
 
-    this.addCommand({
-      id: "open-source-control",
-      name: "Open Source Control view",
-      callback: async () => {
-        await this.activateSourceControlView();
-      }
+    add("refresh-context", "Refresh context", () => this.refreshContext(true));
+    add("open-source-control", "Open Source Control view", () => this.activateSourceControlView());
+    add("switch-repository-context", "Switch repository context", () => this.switchRepositoryContext());
+    add("clear-repository-context", "Clear manual repository context", async () => {
+      this.manualRepoRoot = null;
+      await this.refreshContext(true);
     });
-
-    this.addCommand({
-      id: "switch-repository-context",
-      name: "Switch repository context",
-      callback: async () => {
-        await this.switchRepositoryContext();
-      }
-    });
-
-    this.addCommand({
-      id: "clear-repository-context",
-      name: "Clear manual repository context",
-      callback: async () => {
-        this.manualRepoRoot = null;
-        await this.refreshContext(true);
-      }
-    });
-
-    this.addCommand({
-      id: "stage-current-file",
-      name: "Stage current file",
-      callback: async () => {
-        await this.stageCurrentFile();
-      }
-    });
-
-    this.addCommand({
-      id: "unstage-current-file",
-      name: "Unstage current file",
-      callback: async () => {
-        await this.unstageCurrentFile();
-      }
-    });
-
-    this.addCommand({
-      id: "show-current-file-diff",
-      name: "Show diff for current file",
-      callback: async () => {
-        await this.showCurrentFileDiff();
-      }
-    });
-
-    this.addCommand({
-      id: "commit-current-repo",
-      name: "Commit in current repo",
-      callback: async () => {
-        await this.commitCurrentRepo();
-      }
-    });
-
-    this.addCommand({
-      id: "pull-current-repo",
-      name: "Pull in current repo",
-      callback: async () => {
-        await this.pullCurrentRepo();
-      }
-    });
-
-    this.addCommand({
-      id: "push-current-repo",
-      name: "Push in current repo",
-      callback: async () => {
-        await this.pushCurrentRepo();
-      }
-    });
-
-    this.addCommand({
-      id: "checkout-branch",
-      name: "Checkout or create branch",
-      callback: async () => {
-        await this.checkoutOrCreateBranch();
-      }
-    });
-
-    this.addCommand({
-      id: "rebuild-repository-index",
-      name: "Rebuild repository index",
-      callback: async () => {
-        await this.rebuildRepoRegistry();
-        await this.refreshContext(true);
-      }
+    add("stage-current-file", "Stage current file", () => this.stageCurrentFile());
+    add("unstage-current-file", "Unstage current file", () => this.unstageCurrentFile());
+    add("show-current-file-diff", "Show diff for current file", () => this.showCurrentFileDiff());
+    add("commit-current-repo", "Commit in current repo", () => this.commitCurrentRepo());
+    add("pull-current-repo", "Pull in current repo", () => this.pullCurrentRepo());
+    add("push-current-repo", "Push in current repo", () => this.pushCurrentRepo());
+    add("checkout-branch", "Checkout or create branch", () => this.checkoutOrCreateBranch());
+    add("rebuild-repository-index", "Rebuild repository index", async () => {
+      await this.rebuildRepoRegistry();
+      await this.refreshContext(true);
     });
   }
 
@@ -2054,10 +1986,20 @@ class VsCodeLikeGitPlugin extends Plugin {
     return this.runGit(args, cwd);
   }
 
-  async openHunkStageModal(repoRoot: string, filePath: string): Promise<void> {
-    const diffOutput = await this.runGit(["diff", "--", toLiteralPathspec(filePath)], repoRoot);
+  openHunkStageModal(repoRoot: string, filePath: string): Promise<void> {
+    return this.openHunkPicker(repoRoot, filePath, "Stage");
+  }
+
+  openHunkUnstageModal(repoRoot: string, filePath: string): Promise<void> {
+    return this.openHunkPicker(repoRoot, filePath, "Unstage");
+  }
+
+  private async openHunkPicker(repoRoot: string, filePath: string, action: "Stage" | "Unstage"): Promise<void> {
+    const unstage = action === "Unstage";
+    const diffArgs = unstage ? ["diff", "--cached"] : ["diff"];
+    const diffOutput = await this.runGit([...diffArgs, "--", toLiteralPathspec(filePath)], repoRoot);
     if (!diffOutput.trim()) {
-      new Notice("No unstaged changes to stage by hunk");
+      new Notice(unstage ? "No staged changes to unstage by hunk" : "No unstaged changes to stage by hunk");
       return;
     }
 
@@ -2071,48 +2013,21 @@ class VsCodeLikeGitPlugin extends Plugin {
       this.app,
       hunks,
       patchHeader,
-      `Stage Hunks: ${filePath}`,
-      "Stage Selected",
+      `${action} Hunks: ${filePath}`,
+      `${action} Selected`,
       async (patch) => {
-        const applied = await this.runSourceControlAction("Staging selected hunks…", async () => {
-          await this.applyPatchCached(repoRoot, patch);
-          new Notice(`Staged selected hunks in ${filePath}`);
+        const label = unstage ? "Unstaging selected hunks…" : "Staging selected hunks…";
+        const completed = unstage ? "Unstaged" : "Staged";
+        const applied = await this.runSourceControlAction(label, async () => {
+          await this.applyPatchCached(repoRoot, patch, unstage);
+          new Notice(`${completed} selected hunks in ${filePath}`);
         });
-        if (!applied) throw new Error("Selected hunks could not be staged");
+        if (!applied) throw new Error(`Selected hunks could not be ${completed.toLowerCase()}`);
       }
     ).open();
   }
 
-  async openHunkUnstageModal(repoRoot: string, filePath: string): Promise<void> {
-    const diffOutput = await this.runGit(["diff", "--cached", "--", toLiteralPathspec(filePath)], repoRoot);
-    if (!diffOutput.trim()) {
-      new Notice("No staged changes to unstage by hunk");
-      return;
-    }
-
-    const { patchHeader, hunks } = parseDiffHunks(diffOutput);
-    if (hunks.length === 0) {
-      new Notice("No hunks found in diff");
-      return;
-    }
-
-    new HunkPickerModal(
-      this.app,
-      hunks,
-      patchHeader,
-      `Unstage Hunks: ${filePath}`,
-      "Unstage Selected",
-      async (patch) => {
-        const applied = await this.runSourceControlAction("Unstaging selected hunks…", async () => {
-          await this.applyPatchCached(repoRoot, patch, true);
-          new Notice(`Unstaged selected hunks in ${filePath}`);
-        });
-        if (!applied) throw new Error("Selected hunks could not be unstaged");
-      }
-    ).open();
-  }
-
-  private async applyPatchCached(repoRoot: string, patch: string, reverse = false): Promise<void> {
+  private async applyPatchCached(repoRoot: string, patch: string, reverse: boolean): Promise<void> {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "gitus-"));
     const tmpPath = path.join(tmpDir, "selection.patch");
     await fs.writeFile(tmpPath, patch, "utf8");
@@ -2145,60 +2060,37 @@ class VsCodeLikeGitPlugin extends Plugin {
     }).open();
   }
 
-  async pullCurrentRepo(): Promise<void> {
-    const repoRoot = await this.resolveActiveRepoRoot();
-    if (!repoRoot) {
-      new Notice("No active Git repository found");
-      return;
-    }
-
-    const snapshot = await this.getRepoSnapshot(repoRoot);
-    if (snapshot.status.unstaged > 0 || snapshot.status.untracked > 0) {
-      new ConfirmModal(
-        this.app,
-        "Working tree has local changes. Continue pull anyway?",
-        async () => {
-          await this.runSourceControlAction("Pulling changes…", async () => {
-            await this.runGit(["pull"], repoRoot);
-            new Notice("Pull finished");
-          });
-        }
-      ).open();
-      return;
-    }
-
-    await this.runSourceControlAction("Pulling changes…", async () => {
-      await this.runGit(["pull"], repoRoot);
-      new Notice("Pull finished");
-    });
+  pullCurrentRepo(selectedRoot?: string): Promise<void> {
+    return this.runRemoteOperation("pull", selectedRoot);
   }
 
-  async pushCurrentRepo(): Promise<void> {
-    const repoRoot = await this.resolveActiveRepoRoot();
+  pushCurrentRepo(selectedRoot?: string): Promise<void> {
+    return this.runRemoteOperation("push", selectedRoot);
+  }
+
+  private async runRemoteOperation(command: "pull" | "push", selectedRoot?: string): Promise<void> {
+    const repoRoot = selectedRoot ?? await this.resolveActiveRepoRoot();
     if (!repoRoot) {
       new Notice("No active Git repository found");
       return;
     }
 
-    const snapshot = await this.getRepoSnapshot(repoRoot);
-    if (snapshot.status.unstaged > 0 || snapshot.status.untracked > 0) {
-      new ConfirmModal(
-        this.app,
-        "Working tree has unstaged or untracked changes. Continue push anyway?",
-        async () => {
-          await this.runSourceControlAction("Pushing commits…", async () => {
-            await this.runGit(["push"], repoRoot);
-            new Notice("Push finished");
-          });
-        }
-      ).open();
-      return;
+    const pull = command === "pull";
+    const run = async () => {
+      await this.runSourceControlAction(pull ? "Pulling changes…" : "Pushing commits…", async () => {
+        await this.runGit([command], repoRoot);
+        new Notice(pull ? "Pull finished" : "Push finished");
+      });
+    };
+    const { status } = await this.getRepoSnapshot(repoRoot);
+    if (status.unstaged > 0 || status.untracked > 0) {
+      const message = pull
+        ? "Working tree has local changes. Continue pull anyway?"
+        : "Working tree has unstaged or untracked changes. Continue push anyway?";
+      new ConfirmModal(this.app, message, run).open();
+    } else {
+      await run();
     }
-
-    await this.runSourceControlAction("Pushing commits…", async () => {
-      await this.runGit(["push"], repoRoot);
-      new Notice("Push finished");
-    });
   }
 
   async checkoutOrCreateBranch(): Promise<void> {
@@ -2265,72 +2157,67 @@ class VsCodeLikeGitPlugin extends Plugin {
     return { repoRoot, repoRelativeFile };
   }
 
-  async refreshContext(manual = false): Promise<void> {
-    this.refreshRequestId += 1;
-    this.refreshManualRequested = this.refreshManualRequested || manual;
-    if (!this.refreshPromise) this.refreshPromise = this.runRefreshLoop();
-    await this.refreshPromise;
+  refreshContext(manual = false): Promise<void> {
+    this.refreshManualRequested ||= manual;
+    if (!this.refreshQueued) {
+      this.refreshQueued = true;
+      const run = () => {
+        this.refreshQueued = false;
+        const showNotice = this.refreshManualRequested;
+        this.refreshManualRequested = false;
+        return this.refreshOnce(showNotice);
+      };
+      this.refreshTail = this.refreshTail.then(run, run);
+    }
+    return this.refreshTail;
   }
 
-  private async runRefreshLoop(): Promise<void> {
-    try {
-      while (this.refreshCompletedId < this.refreshRequestId) {
-        const requestId = this.refreshRequestId;
-        const manual = this.refreshManualRequested;
-        this.refreshManualRequested = false;
-
-        if (manual || !this.sourceControlState.snapshot) {
-          this.sourceControlState = { ...this.sourceControlState, loading: true };
-          await this.refreshSourceControlView();
-        }
-
-        try {
-          const repoRoot = await this.resolveActiveRepoRoot();
-          const snapshot = repoRoot ? await this.getRepoSnapshot(repoRoot) : null;
-          if (requestId !== this.refreshRequestId) {
-            this.refreshCompletedId = requestId;
-            continue;
-          }
-
-          this.currentRepoRoot = repoRoot;
-          this.sourceControlState = {
-            snapshot,
-            loading: false,
-            operation: this.activeOperation,
-            error: null
-          };
-
-          if (!snapshot) {
-            this.setStatusBarText("GitUS: no repo");
-          } else {
-            const { status } = snapshot;
-            this.repoRegistry.add(snapshot.repoRoot);
-            const manualTag = this.manualRepoRoot ? " [manual]" : "";
-            this.setStatusBarText(
-              `GitUS ${snapshot.repoName}:${status.branch} S${status.staged} U${status.unstaged} ?${status.untracked} C${status.conflicts} ↑${status.ahead} ↓${status.behind}${manualTag}`
-            );
-            if (manual) new Notice(`Repo: ${snapshot.repoName} (${status.branch})`);
-          }
-        } catch (error) {
-          if (requestId === this.refreshRequestId) {
-            const message = `Git refresh failed: ${this.toErrorMessage(error)}`;
-            this.sourceControlState = {
-              ...this.sourceControlState,
-              loading: false,
-              operation: this.activeOperation,
-              error: message
-            };
-            this.setStatusBarText("GitUS: error");
-            if (manual) new Notice(message);
-          }
-        }
-
-        this.refreshCompletedId = requestId;
-        await this.refreshSourceControlView();
-      }
-    } finally {
-      this.refreshPromise = null;
+  private async refreshOnce(manual: boolean): Promise<void> {
+    if (manual || !this.sourceControlState.snapshot) {
+      this.sourceControlState = { ...this.sourceControlState, loading: true };
+      await this.refreshSourceControlView();
     }
+
+    let repoRoot: string | null = null;
+    let snapshot: RepoSnapshot | null = null;
+    let errorMessage: string | null = null;
+    try {
+      repoRoot = await this.resolveActiveRepoRoot();
+      if (repoRoot) snapshot = await this.getRepoSnapshot(repoRoot);
+    } catch (error) {
+      errorMessage = `Git refresh failed: ${this.toErrorMessage(error)}`;
+    }
+
+    if (this.refreshQueued) {
+      const filePath = this.currentFile?.path;
+      const manualRoot = this.manualRepoRoot;
+      if (await this.resolveActiveRepoRoot() !== repoRoot ||
+          this.currentFile?.path !== filePath || this.manualRepoRoot !== manualRoot) return;
+    }
+
+    if (errorMessage) {
+      const previous = this.sourceControlState.snapshot;
+      this.sourceControlState = {
+        snapshot: previous?.repoRoot === repoRoot ? previous : null,
+        loading: false, operation: this.activeOperation, error: errorMessage
+      };
+      this.setStatusBarText("GitUS: error");
+      if (manual) new Notice(errorMessage);
+    } else {
+      this.sourceControlState = { snapshot, loading: false, operation: this.activeOperation, error: null };
+      if (snapshot) {
+        const { status } = snapshot;
+        this.repoRegistry.add(snapshot.repoRoot);
+        const manualTag = this.manualRepoRoot ? " [manual]" : "";
+        this.setStatusBarText(
+          `GitUS ${snapshot.repoName}:${status.branch} S${status.staged} U${status.unstaged} ?${status.untracked} C${status.conflicts} ↑${status.ahead} ↓${status.behind}${manualTag}`
+        );
+        if (manual) new Notice(`Repo: ${snapshot.repoName} (${status.branch})`);
+      } else {
+        this.setStatusBarText("GitUS: no repo");
+      }
+    }
+    await this.refreshSourceControlView();
   }
 
   private setStatusBarText(text: string): void {
@@ -2410,17 +2297,6 @@ class VsCodeLikeGitPlugin extends Plugin {
     }
   }
 
-  async getActiveRepoSnapshot(): Promise<RepoSnapshot | null> {
-    const repoRoot = await this.resolveActiveRepoRoot();
-    if (!repoRoot) {
-      return null;
-    }
-    if (this.sourceControlState.snapshot?.repoRoot === repoRoot) {
-      return this.sourceControlState.snapshot;
-    }
-    return this.getRepoSnapshot(repoRoot);
-  }
-
   private async resolveRepoRootForCurrentFile(): Promise<string | null> {
     if (!this.currentFile) {
       return null;
@@ -2460,12 +2336,11 @@ class VsCodeLikeGitPlugin extends Plugin {
   }
 
   private async resolveActiveRepoRoot(): Promise<string | null> {
-    if (this.manualRepoRoot) {
-      if (await this.isGitEntry(path.join(this.manualRepoRoot, ".git"))) {
-        return this.manualRepoRoot;
-      }
-      this.repoRegistry.delete(this.manualRepoRoot);
-      this.manualRepoRoot = null;
+    const manualRoot = this.manualRepoRoot;
+    if (manualRoot) {
+      if (await this.isGitEntry(path.join(manualRoot, ".git"))) return manualRoot;
+      this.repoRegistry.delete(manualRoot);
+      if (this.manualRepoRoot === manualRoot) this.manualRepoRoot = null;
     }
 
     const fromCurrentFile = await this.resolveRepoRootForCurrentFile();
@@ -2538,13 +2413,7 @@ class VsCodeLikeGitPlugin extends Plugin {
       if (isRenameOrCopy) index += 1;
 
       const untracked = x === "?" && y === "?";
-      const conflicted =
-        !untracked &&
-        ((x === "U" || y === "U") ||
-          (x === "A" && y === "A") ||
-          (x === "D" && y === "D") ||
-          (x === "A" && y === "D") ||
-          (x === "D" && y === "A"));
+      const conflicted = ["DD", "AU", "UD", "UA", "DU", "AA", "UU"].includes(x + y);
       const staged = !untracked && x !== " ";
       const unstaged = !untracked && y !== " ";
 
